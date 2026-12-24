@@ -1088,7 +1088,17 @@ class AirPlayAppleTVProxy(BasicHttpServer, BaseAirPlayServerAuth):
                 k: v if isinstance(v, str) else v.decode()
                 for k, v in parse_txt_dict(BytesIO(dns_txt), len(dns_txt)).items()
             }
-            output["txtAirPlay"] = format_txt_dict(self._rewrite_dns_txt(dns_data))
+            rewritten = dict(self._rewrite_dns_txt(dns_data))
+            # Only mangle the group of the device itself. When the client has put
+            # the device in one of its own groups, it must recognize that group.
+            for key in ("gid", "pgid"):
+                if key in dns_data:
+                    rewritten[key] = (
+                        shift_hex_identifier(dns_data[key])
+                        if dns_data[key] == self.target_group
+                        else dns_data[key]
+                    )
+            output["txtAirPlay"] = format_txt_dict(rewritten)
         if "pk" in info:
             output["pk"] = BaseAirPlayServerAuth.keys.auth_pub
         if "macAddress" in info:
@@ -1150,8 +1160,18 @@ class AirPlayAppleTVProxy(BasicHttpServer, BaseAirPlayServerAuth):
         )
 
         response = await self.send_to_atv(request)
-        response_data = decode_plist_body(response.body) or {}
-        event_port = response_data["eventPort"]
+        response_data = dict(decode_plist_body(response.body) or {})
+
+        # With combinedGetInfoWithControlSetup the response includes the same
+        # content as /info, so the identity must be rewritten here as well.
+        if "info" in response_data:
+            response_data["info"] = self._rewrite_info(response_data["info"])
+
+        # An already established session can be updated with another SETUP, in
+        # which case the existing event channel is kept and no port is returned.
+        event_port = response_data.get("eventPort")
+        if event_port is None:
+            return response._replace(body=encode_plist_body(response_data))
 
         key = request.headers.get(
             "DACP-ID", request.headers.get("Active-Remote", request.path)
